@@ -3,6 +3,7 @@ package dev.wvr.mixinvisualizer.logic
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.CompilerModuleExtension
+import com.intellij.openapi.roots.OrderEnumerator
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.*
@@ -326,7 +327,6 @@ class MixinProcessor(private val project: Project) {
 
         for (root in classRoots) {
             val classFile = root.findFileByRelativePath(relPath) ?: continue
-
             if (classFile.isValid && !classFile.isDirectory) {
                 return classFile.contentsToByteArray()
             }

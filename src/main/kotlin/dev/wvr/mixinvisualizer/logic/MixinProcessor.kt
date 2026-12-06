@@ -1,9 +1,12 @@
 package dev.wvr.mixinvisualizer.logic
 
+import com.intellij.openapi.module.Module
+import com.intellij.openapi.module.ModuleManager
+import com.intellij.openapi.roots.ModuleRootManager
+import com.intellij.openapi.roots.OrderRootType
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.CompilerModuleExtension
-import com.intellij.openapi.roots.OrderEnumerator
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.*
@@ -94,7 +97,8 @@ class MixinProcessor(private val project: Project) {
 
             if (affected.methods.isEmpty() && affected.fields.isEmpty()) {
                 val original = renderOriginalFull(resolved, showBytecode)
-                val transformed = render(resolved.targetRef, BytecodeUtils.writeClassNode(transformedNode), showBytecode)
+                val transformed =
+                    render(resolved.targetRef, BytecodeUtils.writeClassNode(transformedNode), showBytecode)
                 return original to "// No injections were applied (compact view has nothing to show)\n\n$transformed"
             }
 
@@ -200,8 +204,14 @@ class MixinProcessor(private val project: Project) {
             val clazz = freshPsi.classes.firstOrNull { it.hasAnnotation(MIXIN_ANNOTATION) }
                 ?: freshPsi.classes.firstOrNull()
                 ?: throw ProcessError("", "// Class not found")
+
             val targetRef = findTargetClasses(clazz).firstOrNull()
                 ?: throw ProcessError("", "// No @Mixin annotation")
+
+            // Use the module containing the Mixin, not the target's attached source.
+            val mixinModule = ProjectRootManager.getInstance(project)
+                .fileIndex
+                .getModuleForFile(vFile)
 
             val outerName = targetRef.substringBefore('$')
             val targetPsi = JavaPsiFacade.getInstance(project)
@@ -209,12 +219,24 @@ class MixinProcessor(private val project: Project) {
                 ?: throw ProcessError("", "// Target $targetRef not found")
 
             val nested = targetRef.substringAfter('$', "")
-            val targetBinaryName = getBinaryName(targetPsi) + if (nested.isNotEmpty()) "\$$nested" else ""
-            val targetBytes = findBytecode(targetPsi, targetBinaryName)
-                ?: throw ProcessError("", "// Original bytecode not found")
+            val targetBinaryName = getBinaryName(targetPsi) +
+                    if (nested.isNotEmpty()) "\$$nested" else ""
 
-            val mixinBytes = findBytecode(clazz)
-            val allMixins = if (applyAll) findAllMixinBytes(targetRef, clazz, mixinBytes) else emptyList()
+            val targetBytes = findBytecode(
+                targetPsi,
+                targetBinaryName,
+                mixinModule
+            ) ?: throw ProcessError(
+                "",
+                "// Original bytecode not found: $targetBinaryName"
+            )
+
+            val mixinBytes = findBytecode(clazz, moduleHint = mixinModule)
+            val allMixins = if (applyAll) {
+                findAllMixinBytes(targetRef, clazz, mixinBytes)
+            } else {
+                emptyList()
+            }
 
             ResolvedBytecode(targetRef, targetBytes, mixinBytes, allMixins)
         }
@@ -265,6 +287,7 @@ class MixinProcessor(private val project: Project) {
                     val resolved = (value.operand.type as? PsiClassType)?.resolve()
                     result.add(resolved?.let { ClassUtil.getJVMClassName(it) } ?: value.operand.type.canonicalText)
                 }
+
                 is PsiLiteralExpression -> (value.value as? String)?.let { result.add(it.replace('/', '.')) }
                 is PsiArrayInitializerMemberValue -> value.initializers.forEach { add(it) }
                 else -> {}
@@ -278,57 +301,87 @@ class MixinProcessor(private val project: Project) {
 
     private fun findBytecode(
         psiClass: PsiClass,
-        binaryName: String = getBinaryName(psiClass)
+        binaryName: String = getBinaryName(psiClass),
+        moduleHint: Module? = null
     ): ByteArray? {
         val vFile = psiClass.containingFile?.virtualFile ?: return null
 
-        // The PSI class is already backed by a compiled .class file.
-        if (vFile.fileType.isBinary) {
-            val classFile = vFile.parent?.findChild("$binaryName.class") ?: vFile
-            return classFile.contentsToByteArray()
+        // Already compiled class.
+        if (vFile.fileType.isBinary && vFile.name.endsWith(".class")) {
+            if (vFile.name == "$binaryName.class") {
+                return vFile.contentsToByteArray()
+            }
+
+            val nestedFile = vFile.parent?.findChild("$binaryName.class")
+            if (nestedFile != null && !nestedFile.isDirectory) {
+                return nestedFile.contentsToByteArray()
+            }
+        }
+
+        val pkg = (psiClass.containingFile as? PsiClassOwner)?.packageName ?: ""
+
+        val relPath = buildString {
+            if (pkg.isNotEmpty()) {
+                append(pkg.replace('.', '/'))
+                append('/')
+            }
+            append(binaryName)
+            append(".class")
         }
 
         val fileIndex = ProjectRootManager.getInstance(project).fileIndex
-        val module = fileIndex.getModuleForFile(vFile) ?: return null
 
-        val pkg = (psiClass.containingFile as? PsiClassOwner)?.packageName ?: ""
-        val relPath = (if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/") +
-                binaryName + ".class"
+        // Search the Mixin module first, then other project modules.
+        val modules = buildList {
+            if (moduleHint != null && !moduleHint.isDisposed) {
+                add(moduleHint)
+            }
 
-        // 1. IntelliJ compiler output.
-        val compilerExt = CompilerModuleExtension.getInstance(module)
-        if (compilerExt != null) {
+            for (module in ModuleManager.getInstance(project).modules) {
+                if (!module.isDisposed && none { it == module }) {
+                    add(module)
+                }
+            }
+        }
+
+        // 1. Compiler output directories.
+        for (module in modules) {
+            val compilerExt = CompilerModuleExtension.getInstance(module) ?: continue
+
             for (output in listOfNotNull(
                 compilerExt.compilerOutputPath,
                 compilerExt.compilerOutputPathForTests
             )) {
                 val file = File(output.path, relPath)
-                if (file.isFile) return file.readBytes()
+                if (file.isFile) {
+                    return file.readBytes()
+                }
             }
         }
 
-        // 2. Standard Gradle output directories.
+        // 2. Gradle output directories.
         val sourceRoot = fileIndex.getSourceRootForFile(vFile)
         if (sourceRoot != null) {
             for (root in gradleOutputCandidates(sourceRoot.path)) {
                 val file = File(root, relPath)
-                if (file.isFile) return file.readBytes()
+                if (file.isFile) {
+                    return file.readBytes()
+                }
             }
         }
 
-        // 3. Module classpath roots, including external JAR dependencies.
-        // This is required for RFG's recompiled_minecraft JAR.
-        val classRoots = OrderEnumerator.orderEntries(module)
-            .recursively()
-            .withoutSdk()
-            .withoutModuleSourceEntries()
-            .classes()
-            .roots
+        // 3. All module classpath roots, including external JAR dependencies.
+        for (module in modules) {
+            val rootManager = ModuleRootManager.getInstance(module)
 
-        for (root in classRoots) {
-            val classFile = root.findFileByRelativePath(relPath) ?: continue
-            if (classFile.isValid && !classFile.isDirectory) {
-                return classFile.contentsToByteArray()
+            for (entry in rootManager.orderEntries) {
+                for (root in entry.getFiles(OrderRootType.CLASSES)) {
+                    val classFile = root.findFileByRelativePath(relPath) ?: continue
+
+                    if (classFile.isValid && !classFile.isDirectory) {
+                        return classFile.contentsToByteArray()
+                    }
+                }
             }
         }
 

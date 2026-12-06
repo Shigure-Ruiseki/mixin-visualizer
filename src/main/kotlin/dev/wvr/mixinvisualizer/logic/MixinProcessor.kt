@@ -275,8 +275,13 @@ class MixinProcessor(private val project: Project) {
         return result
     }
 
-    private fun findBytecode(psiClass: PsiClass, binaryName: String = getBinaryName(psiClass)): ByteArray? {
+    private fun findBytecode(
+        psiClass: PsiClass,
+        binaryName: String = getBinaryName(psiClass)
+    ): ByteArray? {
         val vFile = psiClass.containingFile?.virtualFile ?: return null
+
+        // The PSI class is already backed by a compiled .class file.
         if (vFile.fileType.isBinary) {
             val classFile = vFile.parent?.findChild("$binaryName.class") ?: vFile
             return classFile.contentsToByteArray()
@@ -286,23 +291,47 @@ class MixinProcessor(private val project: Project) {
         val module = fileIndex.getModuleForFile(vFile) ?: return null
 
         val pkg = (psiClass.containingFile as? PsiClassOwner)?.packageName ?: ""
-        val relPath = pkg.replace('.', '/') + "/" + binaryName + ".class"
+        val relPath = (if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/") +
+                binaryName + ".class"
 
+        // 1. IntelliJ compiler output.
         val compilerExt = CompilerModuleExtension.getInstance(module)
         if (compilerExt != null) {
-            for (output in listOfNotNull(compilerExt.compilerOutputPath, compilerExt.compilerOutputPathForTests)) {
+            for (output in listOfNotNull(
+                compilerExt.compilerOutputPath,
+                compilerExt.compilerOutputPathForTests
+            )) {
                 val file = File(output.path, relPath)
-                if (file.exists()) return file.readBytes()
+                if (file.isFile) return file.readBytes()
             }
         }
 
+        // 2. Standard Gradle output directories.
         val sourceRoot = fileIndex.getSourceRootForFile(vFile)
         if (sourceRoot != null) {
             for (root in gradleOutputCandidates(sourceRoot.path)) {
                 val file = File(root, relPath)
-                if (file.exists()) return file.readBytes()
+                if (file.isFile) return file.readBytes()
             }
         }
+
+        // 3. Module classpath roots, including external JAR dependencies.
+        // This is required for RFG's recompiled_minecraft JAR.
+        val classRoots = OrderEnumerator.orderEntries(module)
+            .recursively()
+            .withoutSdk()
+            .withoutModuleSourceEntries()
+            .classes()
+            .roots
+
+        for (root in classRoots) {
+            val classFile = root.findFileByRelativePath(relPath) ?: continue
+
+            if (classFile.isValid && !classFile.isDirectory) {
+                return classFile.contentsToByteArray()
+            }
+        }
+
         return null
     }
 
